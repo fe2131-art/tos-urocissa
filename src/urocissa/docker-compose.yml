@@ -1,0 +1,105 @@
+# ============================================================
+# urocissa v3.4.3 (#867, wave96 coordinator revision 2026-12-18)
+# - Upstream image hsa00000/urocissa:3.4.3 (Hub tag verified
+#   2026-12-18: amd64 213,220,658 B sha256:fbd6491c5403 /
+#   arm64 196,819,973 B sha256:f283dd908a38; manifest
+#   sha256:292d94bd3561; pushed 2026-12-15; latest stable).
+#   MIT (see upstream-LICENSE.txt, 1,070 B, tag 3.4.3).
+# - Single container, one published port: the web UI (5673
+#   inside the container) at http://<NAS>:19490/. Rust + Vue
+#   photo/video gallery for massive collections. No external
+#   database: the embedded redb database lives in
+#   gallery-backend/db/index_v7.redb under the app data folder.
+# - Data layout (upstream docs/CONFIG.md + run_urocissa_docker.sh):
+#   gallery-backend/{db,object,upload,config.json} and
+#   gallery-frontend/{dist,public} under one appdata volume
+#   (/uro). The app runs in portable mode when db/ or object/
+#   exists in the working directory, so all data stays inside
+#   the app data folder; without them it would fall back to
+#   ~/.local/share/urocissa (XDG install mode). Media: the
+#   media folder inside the app data folder, watched via
+#   config.json public.syncPaths (rgallery precedent).
+# - Auth (upstream docs/CONFIG.md + authenticate.rs, verified
+#   2026-12-18): single user, no multi-user support. NO
+#   default password; private.password null means ANY password
+#   is accepted (effectively unauthenticated), so this package
+#   generates a random 24-char password at first boot, stores
+#   it at /uro/.urocissa-password (mode 600) and writes it into
+#   config.json before the first start. private.authKey is a
+#   fixed random 48-char value so sessions survive restarts
+#   (null would regenerate it on every start). The password is
+#   stored in plaintext in config.json (upstream design); the
+#   .lang / Remarks say where to read it and how to change it
+#   in the app settings.
+# - Non-root (verified by the boot check, chroot uid 1000):
+#   the upstream /entrypoint.sh mv's root-owned files from
+#   /app into ${UROCISSA_PATH}, so it dies with Permission
+#   denied as uid 1000 (D18, reproduced). The wrapper below
+#   bypasses it entirely: it copies (never moves) the binary
+#   and frontend into the app data folder and runs ./urocissa
+#   there as uid 1000. The cp uses "/." contents form so a
+#   restart does not nest dist/ inside dist/. The binary only
+#   writes inside the data path and syncPaths.
+# - Healthcheck: bash /dev/tcp probe of GET / (the SPA index,
+#   200, no auth required). No wget/curl/busybox in the image
+#   (debian:bookworm-slim, bash + ffmpeg only), no /health
+#   endpoint, no HEALTHCHECK in the upstream Dockerfile.
+#   TO CONFIRM at boot check: bash exists in the published
+#   image and the probe exits 0 when healthy.
+# - External communication (verified by full source grep of
+#   the 3.4.3 tree, 2026-12-18): no telemetry, no update check,
+#   no analytics, no external fonts/scripts/CDN; the web UI is
+#   fully self-contained. The only outbound connection is an
+#   optional Discord webhook for error notifications, disabled
+#   by default (discordHookUrl null) and not configured here.
+#   No SMTP or external service is configured in this package.
+# - No secrets are set in environment on purpose: no password,
+#   no authKey, no Discord webhook URL.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: hsa00000/urocissa:3.4.3
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/uro
+    ports:
+      - "19490:5673"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /uro/gallery-backend/db /uro/gallery-backend/object /uro/gallery-frontend/dist /uro/gallery-frontend/public /uro/media
+        cp -r /app/gallery-backend/. /uro/gallery-backend/
+        cp -r /app/gallery-frontend/. /uro/gallery-frontend/
+        chmod +x /uro/gallery-backend/urocissa
+        if [ ! -f /uro/gallery-backend/config.json ]; then
+          if [ ! -f /uro/.urocissa-password ]; then
+            tr -dc 'a-zA-Z0-9' < /dev/urandom | head -c 24 > /uro/.urocissa-password
+            chmod 600 /uro/.urocissa-password
+          fi
+          PW=$(cat /uro/.urocissa-password)
+          AK=$(tr -dc 'a-zA-Z0-9' < /dev/urandom | head -c 48)
+          cat > /uro/gallery-backend/config.json <<CONFIG_EOF
+        {"public":{"address":"0.0.0.0","port":5673,"limits":{"file":"10GiB","json":"10MiB","data-form":"10GiB"},"syncPaths":["/uro/media"],"discordHookUrl":null,"readOnlyMode":false,"disableImg":false},"private":{"password":"$PW","authKey":"$AK"}}
+        CONFIG_EOF
+        fi
+        cd /uro/gallery-backend
+        exec ./urocissa
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5673;printf 'GET / HTTP/1.0\\r\\n\\r\\n' >&3;grep -q 200 <&3"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+x-app-meta:
+  web:
+    port: 19490
+    protocol: http
